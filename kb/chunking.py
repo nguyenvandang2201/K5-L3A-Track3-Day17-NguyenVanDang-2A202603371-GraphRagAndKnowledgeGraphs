@@ -13,15 +13,18 @@ Every chunk is a dict:
 from __future__ import annotations
 
 import re
+from textwrap import wrap
 
 from .crawl import load_pages
 
-_HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
-_FENCE = re.compile(r"^```")
+_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*)$")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
 def fixed_chunks(page: dict, size: int = 1200, overlap: int = 200) -> list[dict]:
     """Naive baseline: cut the page body every `size` characters with `overlap`."""
+    if not 0 <= overlap < size:
+        raise ValueError("overlap must be non-negative and smaller than size")
     body = page["markdown"]
     out, start, i = [], 0, 0
     while start < len(body):
@@ -45,8 +48,67 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         most ~max_chars, each piece keeping the same breadcrumb.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive")
+
+    chunks = []
+    path: list[tuple[int, str]] = []
+    blocks: list[tuple[str, bool]] = []
+    lines: list[str] = []
+    fence = ""
+    has_code = False
+
+    def flush_block() -> None:
+        nonlocal has_code
+        if lines:
+            blocks.append(("\n".join(lines).rstrip(), has_code))
+            lines.clear()
+        has_code = False
+
+    def flush_section() -> None:
+        flush_block()
+        breadcrumb = " > ".join([page["title"], *(name for _, name in path)])
+        limit = max(1, max_chars - len(breadcrumb) - 2)
+        body = ""
+        for block, is_code in blocks:
+            pieces = wrap(block, width=limit, break_on_hyphens=False) if len(block) > limit and not is_code else [block]
+            for piece in pieces:
+                if body and len(body) + 2 + len(piece) > limit:
+                    chunks.append(_chunk(page, len(chunks), breadcrumb, f"{breadcrumb}\n\n{body}"))
+                    body = ""
+                body = f"{body}\n\n{piece}" if body else piece
+        if body:
+            chunks.append(_chunk(page, len(chunks), breadcrumb, f"{breadcrumb}\n\n{body}"))
+        blocks.clear()
+
+    for line in page["markdown"].splitlines():
+        marker = _FENCE.match(line)
+        if fence:
+            lines.append(line)
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
+                fence = ""
+                flush_block()
+        elif marker:
+            flush_block()
+            fence = marker[1]
+            has_code = True
+            lines.append(line)
+        elif heading := _HEADING.match(line):
+            flush_section()
+            level = len(heading[1])
+            while path and path[-1][0] >= level:
+                path.pop()
+            if level > 1:
+                name = re.sub(r"[ \t]+#+[ \t]*$", "", heading[2]).strip()
+                if name:
+                    path.append((level, name))
+        elif line.strip():
+            lines.append(line)
+        else:
+            flush_block()
+
+    flush_section()
+    return chunks
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:

@@ -114,15 +114,16 @@ def approx_tokens(text: str) -> int:
 # --------------------------------------------------------------------------- cache
 def _load_cache() -> dict[str, dict]:
     global _cache
-    if _cache is None:
-        _cache = {}
-        if _CACHE_FILE.exists():
-            for line in _CACHE_FILE.read_text().splitlines():
-                try:
-                    row = json.loads(line)
-                    _cache[row["key"]] = row
-                except (json.JSONDecodeError, KeyError):
-                    continue
+    with _lock:
+        if _cache is None:
+            _cache = {}
+            if _CACHE_FILE.exists():
+                for line in _CACHE_FILE.read_text(encoding="utf-8").splitlines():
+                    try:
+                        row = json.loads(line)
+                        _cache[row["key"]] = row
+                    except (json.JSONDecodeError, KeyError):
+                        continue
     return _cache
 
 
@@ -199,16 +200,18 @@ def _claude_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[
 
 def _codex_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
     import tempfile
+    from pathlib import Path
 
     full = f"Follow these instructions exactly and do not use any tools.\n<system>\n{system}\n</system>\n\n{prompt}"
-    with tempfile.NamedTemporaryFile("r", suffix=".txt") as last:
+    with tempfile.TemporaryDirectory(prefix="kb-codex-") as work_dir:
+        last = Path(work_dir) / "answer.txt"
         out = subprocess.run(
-            ["codex", "exec", "--skip-git-repo-check", "-s", "read-only", "-m", model,
-             "-c", "model_reasoning_effort=low", "-o", last.name, "-"],
-            input=full, capture_output=True, text=True, timeout=600, cwd=tempfile.gettempdir())
+            ["codex", "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-m", model,
+             "-c", "model_reasoning_effort=low", "-o", str(last), "-"],
+            input=full, capture_output=True, encoding="utf-8", timeout=120, cwd=work_dir)
         if out.returncode != 0:
             raise RuntimeError(f"codex exec failed (exit {out.returncode}): {(out.stderr or out.stdout).strip()[-400:]}")
-        text = open(last.name).read().strip()
+        text = last.read_text(encoding="utf-8").strip()
     return text, approx_tokens(full), approx_tokens(text)
 
 
@@ -269,7 +272,7 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         row = {"key": key, "text": text, "in": tin, "out": tout, "sec": round(sec, 2)}
         with _lock:
             cache[key] = row
-            with _CACHE_FILE.open("a") as f:
+            with _CACHE_FILE.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return text
 

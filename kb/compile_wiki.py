@@ -19,6 +19,7 @@ import re
 import sys
 from collections import defaultdict
 from functools import lru_cache
+from threading import Lock
 
 from . import config, llm
 from .chunking import heading_chunks
@@ -79,6 +80,7 @@ Structure:
 - <topic ids>"""
 
 NOTES_FILE = config.OUT / "page_notes.json"
+_INDEX_COST_LOCK = Lock()
 
 
 # ------------------------------------------------------------------- 1. enrich
@@ -86,18 +88,28 @@ def page_notes(page: dict) -> dict:
     """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
     ['getting-started']) and facts (list of str) for one page. Use the fast tier.
     Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
-    # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+    topic_list = "\n".join(f"- {name}: {description}" for name, description in TOPICS.items())
+    prompt = (f"Title: {page['title']}\nSlug: {page['slug']}\nSection: {page['section']}\n\n"
+              f"Allowed topics:\n{topic_list}\n\nPage:\n{page['markdown'][:6000]}")
+    notes = llm.parse_json(llm.chat(prompt, system=NOTES_SYSTEM, tier="fast", max_tokens=1000))
+    if not isinstance(notes, dict):
+        notes = {}
+    topics, facts, summary = notes.get("topics"), notes.get("facts"), notes.get("summary")
+    topics = list(dict.fromkeys(t for t in topics if isinstance(t, str) and t in TOPICS)) if isinstance(topics, list) else []
+    facts = list(dict.fromkeys(f.strip() for f in facts if isinstance(f, str) and f.strip())) if isinstance(facts, list) else []
+    fallback = "examples" if page["section"] == "examples" else "getting-started"
+    return {"summary": summary.strip() if isinstance(summary, str) and summary.strip() else page["title"],
+            "topics": topics[:3] or [fallback], "facts": facts[:10]}
 
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
-    cached = json.loads(NOTES_FILE.read_text()) if NOTES_FILE.exists() else {}
+    cached = json.loads(NOTES_FILE.read_text(encoding="utf-8")) if NOTES_FILE.exists() else {}
     todo = [p for p in pages if p["slug"] not in cached]
     if todo:
         print(f"  enriching {len(todo)} pages with {config.WORKERS} workers ...")
         for page, notes in zip(todo, llm.pmap(page_notes, todo)):
             cached[page["slug"]] = notes
-        NOTES_FILE.write_text(json.dumps(cached, indent=1, ensure_ascii=False))
+        NOTES_FILE.write_text(json.dumps(cached, indent=1, ensure_ascii=False), encoding="utf-8")
     return {p["slug"]: cached[p["slug"]] for p in pages}
 
 
@@ -115,8 +127,20 @@ def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str,
     (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
     to keep it fast. Never map a canonical page to something else.
     """
-    # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
+    duplicates = {}
+    canonical: list[tuple[dict, set[str]]] = []
+    for page in sorted(pages, key=lambda p: p["slug"]):
+        terms = shingles(page["markdown"])
+        for original, original_terms in canonical:
+            if page["section"] == original["section"]:
+                continue
+            union = terms | original_terms
+            if union and len(terms & original_terms) / len(union) >= threshold:
+                duplicates[page["slug"]] = original["slug"]
+                break
+        else:
+            canonical.append((page, terms))
+    return duplicates
 
 
 # ------------------------------------------------------------------ 3. compile
@@ -127,8 +151,12 @@ def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts
     member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
     topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
     """
-    # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
+    members = "\n".join(f"[{slug}] {fact}" for slug, fact in member_facts)
+    related = "\n".join(f"[{slug}] {fact}" for slug, fact in related_facts)
+    aliases = "\n".join(f"[{duplicate}] duplicates [{original}]" for duplicate, original in duplicates)
+    prompt = (f"Topic: {topic} — {TOPICS[topic]}\n\nMember facts:\n{members}\n\n"
+              f"Related facts from other pages:\n{related}\n\nNear-duplicate aliases:\n{aliases}")
+    return llm.chat(prompt, system=COMPILE_SYSTEM, tier="strong", max_tokens=3000).strip()
 
 
 def build(limit: int | None = None) -> dict:
@@ -149,9 +177,11 @@ def build(limit: int | None = None) -> dict:
 
     jobs = []
     for topic, slugs in sorted(by_topic.items()):
-        members = [(s, f) for s in slugs if s not in dup for f in notes[s]["facts"]]
+        source_slugs = list(dict.fromkeys(dup.get(slug, slug) for slug in slugs))
+        member_sources = set(source_slugs)
+        members = [(s, f) for s in source_slugs for f in notes[s]["facts"]]
         query = tokenize(TOPICS[topic] + " " + " ".join(f for _, f in members)[:1500])
-        related = [all_facts[i] for i, _ in fact_index.top(query, 40) if all_facts[i][0] not in slugs][:15]
+        related = [all_facts[i] for i, _ in fact_index.top(query, 40) if all_facts[i][0] not in member_sources][:15]
         dups = [(d, c) for d, c in dup.items() if d in slugs or c in slugs]
         jobs.append((topic, members, related, dups))
     print(f"  compiling {len(jobs)} topic articles ...")
@@ -186,9 +216,10 @@ def build(limit: int | None = None) -> dict:
 
 def _save_index_cost(name: str, stats: dict) -> None:
     path = config.OUT / "index_costs.json"
-    data = json.loads(path.read_text()) if path.exists() else {}
-    data[name] = stats
-    path.write_text(json.dumps(data, indent=2))
+    with _INDEX_COST_LOCK:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        data[name] = stats
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
 # --------------------------------------------------------------------- 4. ask
